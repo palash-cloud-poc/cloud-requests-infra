@@ -1,7 +1,7 @@
-# Replace the org/team with your real platform engineering team.
-# GitHub uses the last matching pattern, so requests and workflow changes need
-# a platform engineer review before merge.
-*                           @your-org/platform-engineers
-/requests/                  @your-org/platform-engineers
-/.github/                   @your-org/platform-engineers
-/policy/                    @your-org/platform-engineers
+cd "D:\use case\poc\cloud-request-agent\repo_template"
+git checkout main
+git pull origin main
+# edit CODEOWNERS (the content from my last message)
+git add CODEOWNERS
+git commit -m "Set CODEOWNERS to real reviewer"
+git push origin main
