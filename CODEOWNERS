@@ -1,7 +1,7 @@
-cd "D:\use case\poc\cloud-request-agent\repo_template"
-git checkout main
-git pull origin main
-# edit CODEOWNERS (the content from my last message)
-git add CODEOWNERS
-git commit -m "Set CODEOWNERS to real reviewer"
-git push origin main
+# GitHub uses the last matching pattern.
+*             @Bakaaastaa
+/requests/    @Bakaaastaa
+/.github/     @Bakaaastaa
+/policy/      @Bakaaastaa
+/terraform/   @Bakaaastaa
+/scripts/     @Bakaaastaa
