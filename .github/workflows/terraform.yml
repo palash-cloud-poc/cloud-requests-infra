@@ -1,0 +1,194 @@
+name: terraform
+
+# PR checks are the merge gate: validate, plan and policy must all succeed on the
+# PR head commit. The apply job only runs after the harness merges to main.
+on:
+  pull_request:
+    paths:
+      - "requests/**"
+  push:
+    branches: ["main"]
+    paths:
+      - "requests/**"
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+concurrency:
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # false = dry-run: variable checks plus simulated plan/apply. true = real Terraform
+  # against the dev subscription using GitHub OIDC (no cloud secrets stored in GitHub).
+  TERRAFORM_REAL: ${{ vars.TERRAFORM_REAL || 'false' }}
+  TF_IN_AUTOMATION: "true"
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+  TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+  TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+
+jobs:
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Find changed request files
+        id: files
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="origin/${{ github.base_ref }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          git fetch origin "${{ github.base_ref || 'main' }}" --depth=1 || true
+          changed=$(git diff --name-only "$base" HEAD -- 'requests/*.tfvars' 'requests/*.tf' | tr '\n' ' ')
+          echo "files=$changed" >> "$GITHUB_OUTPUT"
+          test -n "$changed" || { echo "No request files changed."; exit 2; }
+      - name: Variable checks (dry-run)
+        if: env.TERRAFORM_REAL != 'true'
+        run: python scripts/check_vars.py ${{ steps.files.outputs.files }}
+      - uses: hashicorp/setup-terraform@v3
+        if: env.TERRAFORM_REAL == 'true'
+        with:
+          terraform_version: "1.9.8"
+      - name: terraform fmt and validate
+        if: env.TERRAFORM_REAL == 'true'
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+
+  plan:
+    name: plan
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Find changed request files
+        id: files
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="origin/${{ github.base_ref }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          git fetch origin "${{ github.base_ref || 'main' }}" --depth=1 || true
+          changed=$(git diff --name-only "$base" HEAD -- 'requests/*.tfvars' 'requests/*.tf' | tr '\n' ' ')
+          echo "files=$changed" >> "$GITHUB_OUTPUT"
+      - name: Simulated plan (dry-run)
+        if: env.TERRAFORM_REAL != 'true'
+        run: python scripts/simulate_plan.py ${{ steps.files.outputs.files }} | tee plan.txt
+      - uses: hashicorp/setup-terraform@v3
+        if: env.TERRAFORM_REAL == 'true'
+        with:
+          terraform_version: "1.9.8"
+      - uses: azure/login@v2
+        if: env.TERRAFORM_REAL == 'true'
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: terraform plan
+        if: env.TERRAFORM_REAL == 'true'
+        run: |
+          for f in ${{ steps.files.outputs.files }}; do
+            terraform init -input=false \
+              -backend-config="resource_group_name=$TF_STATE_RESOURCE_GROUP" \
+              -backend-config="storage_account_name=$TF_STATE_STORAGE_ACCOUNT" \
+              -backend-config="container_name=$TF_STATE_CONTAINER" \
+              -backend-config="key=${f//\//_}.tfstate"
+            terraform plan -input=false -no-color -var-file="$f" -out="${f}.plan"
+            terraform show -json "${f}.plan" > "${f}.plan.json"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plans
+          path: |
+            *.plan
+            *.plan.json
+            plan.txt
+
+  policy:
+    name: policy
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Find changed request files
+        id: files
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="origin/${{ github.base_ref }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          git fetch origin "${{ github.base_ref || 'main' }}" --depth=1 || true
+          changed=$(git diff --name-only "$base" HEAD -- 'requests/*.tfvars' 'requests/*.tf' | tr '\n' ' ')
+          echo "files=$changed" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: plans
+          path: .
+      - name: Policy checks (five rules)
+        run: |
+          for f in ${{ steps.files.outputs.files }}; do
+            if [ -f "${f}.plan.json" ]; then
+              python policy/check_policy.py --plan "${f}.plan.json"
+            else
+              python policy/check_policy.py --tfvars "$f"
+            fi
+          done
+
+  apply:
+    name: apply
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [validate, plan, policy]
+    runs-on: ubuntu-latest
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Find changed request files
+        id: files
+        run: |
+          base="${{ github.event.before }}"
+          changed=$(git diff --name-only "$base" HEAD -- 'requests/*.tfvars' 'requests/*.tf' | tr '\n' ' ')
+          echo "files=$changed" >> "$GITHUB_OUTPUT"
+      - name: Simulated apply (dry-run)
+        if: env.TERRAFORM_REAL != 'true'
+        run: python scripts/simulate_apply.py ${{ steps.files.outputs.files }}
+      - uses: hashicorp/setup-terraform@v3
+        if: env.TERRAFORM_REAL == 'true'
+        with:
+          terraform_version: "1.9.8"
+      - uses: azure/login@v2
+        if: env.TERRAFORM_REAL == 'true'
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: terraform apply
+        if: env.TERRAFORM_REAL == 'true'
+        run: |
+          for f in ${{ steps.files.outputs.files }}; do
+            terraform init -input=false \
+              -backend-config="resource_group_name=$TF_STATE_RESOURCE_GROUP" \
+              -backend-config="storage_account_name=$TF_STATE_STORAGE_ACCOUNT" \
+              -backend-config="container_name=$TF_STATE_CONTAINER" \
+              -backend-config="key=${f//\//_}.tfstate"
+            terraform apply -input=false -auto-approve -no-color -var-file="$f"
+          done
