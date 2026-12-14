@@ -1,0 +1,95 @@
+name: terraform-live
+
+# Live path: a requests/live/*.tfvars file creates ONE real storage account with Terraform against the
+# local Azure emulator. PR checks run on GitHub-hosted runners and never reach the laptop. Only a reviewed
+# merge to main runs on the self-hosted "floci" runner, where the real plan is policy-checked again and a
+# platform engineer must approve the "azure-live" deployment before apply.
+on:
+  pull_request:
+    paths: ["requests/live/**"]
+  push:
+    branches: ["main"]
+    paths: ["requests/live/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-live   # one live change at a time, never cancelled halfway
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      file: ${{ steps.files.outputs.file }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Exactly one live request file
+        id: files
+        run: |
+          base="${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}"
+          files=$(git diff --name-only --diff-filter=AM "$base" HEAD -- 'requests/live/*.tfvars')
+          count=$(printf '%s\n' "$files" | grep -c . || true)
+          [ "$count" = "1" ] || { echo "A live change takes exactly one request file, got $count: $files"; exit 1; }
+          echo "$files" | grep -Eq '^requests/live/[A-Za-z0-9._-]+\.tfvars$' || { echo "Bad file name: $files"; exit 1; }
+          echo "file=$files" >> "$GITHUB_OUTPUT"
+      - name: Variable checks
+        run: python scripts/check_vars.py "${{ steps.files.outputs.file }}"
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+      - name: terraform fmt and validate (live root)
+        working-directory: live
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+
+  plan:
+    name: plan
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Plan preview (the real plan runs on the runner after the merge)
+        run: python scripts/simulate_plan.py "${{ needs.validate.outputs.file }}"
+
+  policy:
+    name: policy
+    needs: [validate, plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Policy checks (five rules + live allowlist)
+        run: python policy/check_policy.py --tfvars "${{ needs.validate.outputs.file }}" --live
+
+  live-plan:
+    name: live-plan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [validate, policy]
+    runs-on: [self-hosted, floci]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Real terraform plan + live policy on the plan JSON
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\live.ps1 -Action plan -File "${{ needs.validate.outputs.file }}"
+
+  apply:
+    name: apply
+    needs: [validate, live-plan]
+    runs-on: [self-hosted, floci]
+    environment: azure-live   # a platform engineer approves this deployment on GitHub
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: terraform apply (the saved, policy-checked plan)
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\live.ps1 -Action apply -File "${{ needs.validate.outputs.file }}"

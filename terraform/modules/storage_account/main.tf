@@ -16,3 +16,5 @@ resource "azurerm_storage_account" "this" {
   public_network_access_enabled   = false
   tags                            = var.tags
 }
+
+output "id" { value = azurerm_storage_account.this.id }

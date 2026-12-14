@@ -6,10 +6,12 @@ on:
   pull_request:
     paths:
       - "requests/**"
+      - "!requests/live/**"   # live requests use terraform-live.yml
   push:
     branches: ["main"]
     paths:
       - "requests/**"
+      - "!requests/live/**"   # live requests use terraform-live.yml
 
 permissions:
   contents: read

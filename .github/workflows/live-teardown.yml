@@ -1,0 +1,24 @@
+name: live-teardown
+
+# Manual clean-up after a demo: destroys every live resource that has Terraform state on the runner.
+# Started by hand (Actions > live-teardown > Run workflow) and gated by the same azure-live approval.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-live
+  cancel-in-progress: false
+
+jobs:
+  destroy:
+    name: destroy
+    runs-on: [self-hosted, floci]
+    environment: azure-live
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: terraform destroy (all live requests)
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\live.ps1 -Action destroy
