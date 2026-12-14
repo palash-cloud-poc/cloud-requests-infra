@@ -76,4 +76,13 @@ module "storage_account" {
   tags           = var.tags
 }
 
+# A private "logs" container in the account: the requester's "keep our log files", and what the
+# emulator console shows (its Storage page lists the containers of one account).
+resource "azurerm_storage_container" "logs" {
+  name                  = "logs"
+  storage_account_id    = module.storage_account.id # ARM API, no data-plane hostname needed
+  container_access_type = "private"
+}
+
 output "resource_id" { value = module.storage_account.id }
+output "container_id" { value = azurerm_storage_container.logs.id }
