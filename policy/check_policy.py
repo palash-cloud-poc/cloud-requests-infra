@@ -7,6 +7,9 @@ Rules (same thresholds as the local harness in agent.py):
   4. no destroy or replace actions
   5. resource name follows the naming convention for its type
 
+With --live (requests/live/*), four more rules: exactly one create and nothing else, only a
+storage account, only Standard_LRS, only the landing-zone resource group.
+
 Exit code 0 only when every rule passes.
 """
 import argparse
@@ -23,6 +26,7 @@ NAME_PATTERNS = {
     "azurerm_storage_account": r"^st[a-z0-9]{3,22}$",
 }
 DESTRUCTIVE = {"delete", "replace"}
+LIVE_TYPE, LIVE_SKU, LIVE_RG = "azurerm_storage_account", "LRS", "rg-cloudreq-live"
 
 
 def _literal(value):
@@ -68,21 +72,24 @@ def from_tfvars(path):
     kind = v.get("item", "linux_vm")
     rtype = "azurerm_storage_account" if kind == "storage_account" else f"azurerm_{kind}"
     return [{"type": rtype, "name": v.get("name", ""), "location": v.get("location", ""),
-             "public_ip": v.get("public_ip"), "tags": v.get("tags") or {}, "actions": ["create"]}]
+             "public_ip": v.get("public_ip"), "tags": v.get("tags") or {}, "actions": ["create"],
+             "sku": str(v.get("size", "")).replace("Standard_", ""), "resource_group": v.get("resource_group")}]
 
 
 def from_plan(path):
     doc = json.loads(Path(path).read_text(encoding="utf-8"))
     out = []
-    for change in doc.get("resource_changes") or []:
-        change = change.get("change") or {}
+    for rc in doc.get("resource_changes") or []:
+        change = rc.get("change") or {}
         after = change.get("after") or {}
-        out.append({"type": change.get("type") or change.get("address", "").split(".")[0],
-                    "name": after.get("name") or change.get("address", ""),
+        out.append({"type": rc.get("type") or rc.get("address", "").split(".")[0],
+                    "name": after.get("name") or rc.get("address", ""),
                     "location": after.get("location", ""),
                     "public_ip": after.get("public_ip_address") or after.get("public_ip"),
                     "tags": after.get("tags") or {},
-                    "actions": change.get("actions") or []})
+                    "actions": change.get("actions") or [],
+                    "sku": after.get("account_replication_type"),
+                    "resource_group": after.get("resource_group_name")})
     return out
 
 
@@ -100,15 +107,26 @@ def evaluate(resources):
     return checks
 
 
+def evaluate_live(resources):
+    changed = [r for r in resources if r["actions"] not in (["no-op"], ["read"])]
+    return [
+        ("Live: exactly one create, nothing else", len(changed) == 1 and changed[0]["actions"] == ["create"]),
+        ("Live: storage account only", all(r["type"] == LIVE_TYPE for r in changed)),
+        ("Live: Standard_LRS only", all(r["sku"] == LIVE_SKU for r in changed)),
+        ("Live: landing-zone resource group only", all(r["resource_group"] == LIVE_RG for r in changed)),
+    ]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--plan")
     ap.add_argument("--tfvars")
+    ap.add_argument("--live", action="store_true", help="also apply the live-path rules")
     args = ap.parse_args()
     if not args.plan and not args.tfvars:
         ap.error("one of --plan or --tfvars is required")
     resources = from_plan(args.plan) if args.plan else from_tfvars(args.tfvars)
-    checks = evaluate(resources)
+    checks = evaluate(resources) + (evaluate_live(resources) if args.live else [])
     for rule, ok in checks:
         print(f"{'PASS' if ok else 'FAIL'}  {rule}")
     return 0 if all(ok for _, ok in checks) else 1
