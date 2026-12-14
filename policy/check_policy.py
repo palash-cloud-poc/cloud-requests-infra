@@ -7,8 +7,9 @@ Rules (same thresholds as the local harness in agent.py):
   4. no destroy or replace actions
   5. resource name follows the naming convention for its type
 
-With --live (requests/live/*), four more rules: exactly one create and nothing else, only a
-storage account, only Standard_LRS, only the landing-zone resource group.
+With --live (requests/live/*), more rules. On a real plan: exactly one storage account and one
+private container are created and nothing else changes. On tfvars and plan: Standard_LRS only,
+landing-zone resource group only.
 
 Exit code 0 only when every rule passes.
 """
@@ -27,6 +28,7 @@ NAME_PATTERNS = {
 }
 DESTRUCTIVE = {"delete", "replace"}
 LIVE_TYPE, LIVE_SKU, LIVE_RG = "azurerm_storage_account", "LRS", "rg-cloudreq-live"
+LIVE_CHILD = "azurerm_storage_container"  # the private "logs" container that live/main.tf adds
 
 
 def _literal(value):
@@ -89,14 +91,16 @@ def from_plan(path):
                     "tags": after.get("tags") or {},
                     "actions": change.get("actions") or [],
                     "sku": after.get("account_replication_type"),
+                    "access": after.get("container_access_type"),
                     "resource_group": after.get("resource_group_name")})
     return out
 
 
 def evaluate(resources):
     checks = []
-    checks.append(("Required tags present", all(all(r["tags"].get(t) for t in REQUIRED_TAGS) for r in resources)))
-    checks.append(("Region allowed", all(r["location"] in ALLOWED_REGIONS for r in resources)))
+    top = [r for r in resources if r["type"] != LIVE_CHILD]  # a container has no tags or region of its own
+    checks.append(("Required tags present", all(all(r["tags"].get(t) for t in REQUIRED_TAGS) for r in top)))
+    checks.append(("Region allowed", all(r["location"] in ALLOWED_REGIONS for r in top)))
     checks.append(("No public IP", all(not r["public_ip"] for r in resources)))
     checks.append(("No destroy or replace", all(not (set(r["actions"]) & DESTRUCTIVE) for r in resources)))
     named = []
@@ -107,14 +111,24 @@ def evaluate(resources):
     return checks
 
 
-def evaluate_live(resources):
+def evaluate_live(resources, plan=False):
     changed = [r for r in resources if r["actions"] not in (["no-op"], ["read"])]
-    return [
-        ("Live: exactly one create, nothing else", len(changed) == 1 and changed[0]["actions"] == ["create"]),
-        ("Live: storage account only", all(r["type"] == LIVE_TYPE for r in changed)),
-        ("Live: Standard_LRS only", all(r["sku"] == LIVE_SKU for r in changed)),
-        ("Live: landing-zone resource group only", all(r["resource_group"] == LIVE_RG for r in changed)),
+    accounts = [r for r in changed if r["type"] == LIVE_TYPE]
+    checks = []
+    if plan:  # tfvars only describe the account; the container comes from live/main.tf
+        checks += [
+            ("Live: creates exactly one storage account and one container, nothing else",
+             all(r["actions"] == ["create"] for r in changed)
+             and sorted(r["type"] for r in changed) == sorted([LIVE_TYPE, LIVE_CHILD])),
+            ("Live: container is private", all(r["access"] == "private" for r in changed if r["type"] == LIVE_CHILD)),
+        ]
+    else:
+        checks.append(("Live: storage account only", len(accounts) == 1 and len(changed) == 1))
+    checks += [
+        ("Live: Standard_LRS only", all(r["sku"] == LIVE_SKU for r in accounts)),
+        ("Live: landing-zone resource group only", all(r["resource_group"] == LIVE_RG for r in accounts)),
     ]
+    return checks
 
 
 def main():
@@ -126,7 +140,7 @@ def main():
     if not args.plan and not args.tfvars:
         ap.error("one of --plan or --tfvars is required")
     resources = from_plan(args.plan) if args.plan else from_tfvars(args.tfvars)
-    checks = evaluate(resources) + (evaluate_live(resources) if args.live else [])
+    checks = evaluate(resources) + (evaluate_live(resources, plan=bool(args.plan)) if args.live else [])
     for rule, ok in checks:
         print(f"{'PASS' if ok else 'FAIL'}  {rule}")
     return 0 if all(ok for _, ok in checks) else 1

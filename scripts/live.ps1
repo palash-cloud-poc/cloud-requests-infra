@@ -52,7 +52,7 @@ elseif ($Action -eq "apply") {
   Remove-Item "$StateDir\$Key.plan*"   # a plan is applied once
   $Id = (Get-Content "$StateDir\$Key.id" -Raw).Trim()
   $Res = Invoke-RestMethod "$Emu${Id}?api-version=2023-01-01"   # read it back from the emulator
-  Add-Summary "Created storage account $($Res.name) in $Rg."
+  Add-Summary "Created storage account $($Res.name) in $Rg, with a private container 'logs'."
   Add-Summary "resource_id=$Id"
 }
 else {

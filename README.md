@@ -113,13 +113,13 @@ tokens.
 
 ## Live path (real Terraform, local Azure emulator)
 
-Request files under `requests/live/` create one real storage account with Terraform against
-Floci AZ, a local Azure emulator. No Azure account and no cost.
+Request files under `requests/live/` create one real storage account, with a private `logs`
+container, with Terraform against Floci AZ, a local Azure emulator. No Azure account and no cost.
 
 - `terraform-live.yml`: on the PR, validate, plan (preview) and policy run on GitHub-hosted runners.
   After a reviewed merge, `live-plan` runs a real `terraform plan` on the self-hosted runner (label
-  `floci`) and checks the plan JSON with `check_policy.py --live`: exactly one create, storage
-  account only, Standard_LRS, resource group `rg-cloudreq-live`. `apply` then waits for a platform
+  `floci`) and checks the plan JSON with `check_policy.py --live`: exactly one storage account and
+  one private container are created and nothing else, Standard_LRS, resource group `rg-cloudreq-live`. `apply` then waits for a platform
   engineer to approve the `azure-live` environment and applies exactly that saved plan.
 - `live-teardown.yml`: started by hand after a demo; destroys every live resource (same approval).
 - `live/main.tf`: the only emulator-specific part is the provider block. For real Azure, replace it
